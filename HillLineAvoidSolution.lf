@@ -1,0 +1,148 @@
+/**
+ * Drive forward, and back away + turn whenever a line sensor detects
+ * the dark edge of the ramp.
+ */
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+// Line reads the infrared sensors.
+// Motors drives the wheels.
+// Display controls the robot's LCD.
+import Line, Motors, Display from <pololu-3pi-c>
+
+main reactor(
+  // Time allowed to move the sensors over light and dark surfaces.
+  calibration_time: time = 10 s,
+
+  // How often the sensors are read.
+  sample_period: time = 100 ms,
+
+  // Readings above this value are considered dark.
+  black_threshold: int = 500,
+
+  // Motor power while driving forward, backing up, and turning.
+  forward_power: float = 0.15,
+  backup_power:  float = 0.15,
+  turn_power:    float = 0.1,
+
+  // How long to back up / turn for, each time an edge is detected.
+  backup_time: time = 500 ms,
+  turn_time: time   = 500 ms
+) {
+  // Create the line-sensor, motor, and display reactors.
+  line = new Line()
+  motors = new Motors()
+  display = new Display()
+
+  // Trigger a sensor reading every sample_period.
+  timer read(0, sample_period)
+
+  // Fire once after the calibration period.
+  timer end_calibration(calibration_time)
+
+  
+
+  // Actions used for the short back-up then turn sequence when an
+  // edge is detected.
+  logical action back_up_done
+  logical action turn_done
+
+  // Which side(s) saw the edge, for the Backing->Turning handoff.
+  state edge_left: bool = false
+  state edge_center: bool = false
+  state edge_right: bool = false
+
+  // When the program starts: begin calibrating and show instructions
+  // on the LCD telling you to move the robot over light and dark areas.
+  reaction(startup) -> line.calibrate, display.line0, display.line1, display.line2 {=
+    lf_set(line.calibrate, true);
+    lf_set(display.line0, "CALIBRATING");
+    lf_set(display.line1, "Move over light");
+    lf_set(display.line2, "and dark areas");
+  =}
+
+  // Every sample_period, ask the line sensor for a fresh reading.
+  reaction(read) -> line.trigger {=
+    lf_set(line.trigger, true);
+  =}
+
+  // Calibration time is up: stop calibrating and start driving forward.
+  reaction(end_calibration) -> line.calibrate, motors.left_power, motors.right_power, display.line0 {=
+    lf_set(line.calibrate, false);
+    lf_set(motors.left_power, self->forward_power);
+    lf_set(motors.right_power, self->forward_power);
+    lf_set(display.line0, "DRIVING");
+  =}
+
+  // Drive forward, watching every sensor reading for a dark edge.
+  initial mode Driving {
+    reaction(line.reflect)
+        -> reset(Backing), motors.left_power, motors.right_power,
+           display.line0, back_up_done {=
+      bool left_detected   = line.reflect->value[0] > self->black_threshold ||
+                             line.reflect->value[1] > self->black_threshold;
+      bool center_detected = line.reflect->value[1] > self->black_threshold ||
+                             line.reflect->value[2] > self->black_threshold ||
+                             line.reflect->value[3] > self->black_threshold;
+      bool right_detected  = line.reflect->value[3] > self->black_threshold ||
+                             line.reflect->value[4] > self->black_threshold;
+
+      // If any sensor saw dark, we've found an edge, react to it !!
+      if (left_detected || center_detected || right_detected) {
+        self->edge_left   = left_detected;
+        self->edge_center = center_detected;
+        self->edge_right  = right_detected;
+
+        // Remember which side(s) saw the edge, then start backing away.
+        lf_set(motors.left_power, -self->backup_power);
+        lf_set(motors.right_power, -self->backup_power);
+        lf_set(display.line0, "BACKING");
+
+        // After backup_time has passed, back_up_done will fire below.
+        lf_schedule(back_up_done, self->backup_time);
+        lf_set_mode(Backing);
+      }
+    =}
+  }
+
+  // Done backing up: turn away from whichever side saw the edge.
+  mode Backing {
+    reaction(back_up_done)
+        -> reset(Turning), motors.left_power, motors.right_power,
+           display.line0, turn_done {=
+      if (self->edge_left && !self->edge_right) {
+        lf_set(motors.left_power, self->turn_power);
+        lf_set(motors.right_power, -self->turn_power);
+        lf_set(display.line0, "TURN RIGHT");
+      } else if (self->edge_right && !self->edge_left) {
+        lf_set(motors.left_power, -self->turn_power);
+        lf_set(motors.right_power, self->turn_power);
+        lf_set(display.line0, "TURN LEFT");
+      } else {
+        lf_set(motors.left_power, self->turn_power);
+        lf_set(motors.right_power, -self->turn_power);
+        lf_set(display.line0, "TURN RIGHT");
+      }
+
+      // After turn_time has passed, turn_done will fire and we'll
+      // resume driving forward (see the Turning mode below).
+      lf_schedule(turn_done, self->turn_time);
+      lf_set_mode(Turning);
+    =}
+  }
+
+  // Done turning: resume driving forward.
+  mode Turning {
+    reaction(turn_done) -> reset(Driving), motors.left_power, motors.right_power, display.line0 {=
+      lf_set(motors.left_power, self->forward_power);
+      lf_set(motors.right_power, self->forward_power);
+      lf_set(display.line0, "DRIVING");
+      lf_set_mode(Driving);
+    =}
+  }
+}

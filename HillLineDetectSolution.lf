@@ -1,0 +1,89 @@
+/**
+ * Detect dark boundaries using the five line sensors.
+ */
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+// Line reads the infrared sensors.
+// Display controls the robot's LCD.
+import Line, Display from <pololu-3pi-c>
+
+
+main reactor(
+  // Time allowed to move the sensors over light and dark surfaces.
+  calibration_time: time = 10 s,
+
+  // How often the sensors are read.
+  sample_period: time = 100 ms,
+
+  // Readings above this value are considered dark.
+  black_threshold: int = 500
+ ) {
+  // Create the line-sensor and display reactors.
+  line    = new Line()
+  display = new Display()
+
+  // Trigger a sensor reading every 100 milliseconds.
+  timer read(0, sample_period)
+
+  // Fire once after the 10-second calibration period.
+  timer end_calibration(calibration_time)
+
+
+  // Show calibration instructions when the robot starts.
+  reaction(startup)
+      -> display.line0, display.line1, display.line2 {=
+    
+    lf_set(display.line0, "CALIBRATING");
+    lf_set(display.line1, "Move over light");
+    lf_set(display.line2, "and dark areas");
+  =}
+
+
+  // Request a sensor reading.
+  //
+  // The Line reactor starts in calibration mode, so readings
+  // during the first 10 seconds are used for calibration.
+  reaction(read) -> line.trigger {=
+    lf_set(line.trigger, true);
+  =}
+
+
+  // Tell the Line reactor to stop calibrating.
+  // Future readings will now be calibrated values from 0 to 1000.
+  reaction(end_calibration) -> line.calibrate {=
+    lf_set(line.calibrate, false);
+  =}
+
+
+  // This reaction runs whenever calibrated readings are available.
+  reaction(line.reflect)
+      -> display.line0, display.line1, display.line2 {=
+
+    // Sensors 0 and 1 represent the left region.
+    bool left_detected =
+        line.reflect->value[0] > self->black_threshold ||
+        line.reflect->value[1] > self->black_threshold;
+
+    // Sensors 1, 2, and 3 represent the center region.
+    bool center_detected =
+        line.reflect->value[1] > self->black_threshold ||
+        line.reflect->value[2] > self->black_threshold ||
+        line.reflect->value[3] > self->black_threshold;
+
+    // Sensors 3 and 4 represent the right region.
+    bool right_detected =
+        line.reflect->value[3] > self->black_threshold ||
+        line.reflect->value[4] > self->black_threshold;
+
+    // Display every region that currently detects a dark surface.
+    lf_set(display.line0, left_detected ? "Left" : "");
+    lf_set(display.line1, center_detected ? "Center" : "");
+    lf_set(display.line2, right_detected ? "Right" : "");
+  =}
+}

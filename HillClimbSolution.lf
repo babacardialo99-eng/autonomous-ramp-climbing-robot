@@ -1,0 +1,318 @@
+/**
+ * Climb the ramp, notice when we reach the top, turn around,
+ * and drive back down staying away from the dark edges.
+ */
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+import Line, Encoders, Accelerometer, GyroAngle, MotorsWithFeedback, Display from <pololu-3pi-c>
+import Tilt from "lib/Tilt.lf"
+
+preamble {=
+  #include <math.h>  // needed for fabsf()
+=}
+
+main reactor (
+  // How long to calibrate the line sensors.
+  calibration_time: time = 10 s,
+
+  // How often to read the sensors.
+  sample_period: time = 50 ms,
+  
+  // A line sensor reading above this means "dark edge detected".
+  black_threshold: int = 700,
+  
+  // How fast (m/s) we drive forward while going up/down the ramp.
+  base_speed: float = 0.08,
+
+  // Determines how strongly roll changes the wheel speeds.
+  roll_gain: float = 0.003,
+
+  // Wheel speed (m/s) used for turning: both the small edge-avoidance
+  turn_speed: float = 0.08,
+
+  // Wheel speed used while backing away from an edge.
+  backup_speed: float = 0.06,
+
+// At or below 5 degrees means the robot is approximately flat.
+flat_threshold: float = 5.0,
+
+// At or above 8 degrees confirms that the robot entered the slope.
+slope_threshold: float = 8.0,
+
+// Require five consecutive slope readings before confirming it.
+slope_confirm_samples: int = 5,
+
+// How long to back up when an edge is detected.
+backup_time: time = 700 ms,
+
+  // small avoidance turn at a black edge
+  edge_turn_angle: float = 45.0,
+  
+  // large turnaround at the top of the ramp
+  top_turn_angle: float = 170.0
+  ) {
+   // reactor instances that communicate with the robot’s hardware.
+   line = new Line()
+   gyro = new GyroAngle()
+   accelerometer = new Accelerometer()
+   encoders = new Encoders() // It measures the robot’s accumulated rotation angle.
+   tilt = new Tilt()
+   motor    = new MotorsWithFeedback()
+   display = new Display()
+   
+   // connect the accelerometer output into the tilt inputs
+   accelerometer.x, accelerometer.y, accelerometer.z
+   -> tilt.x, tilt.y, tilt.z
+
+   // send wheel rotation to the feedback controller: 
+   encoders.left  -> motor.left
+   encoders.right -> motor.right
+   
+   timer read(0, sample_period) // fires every 50 ms
+   timer end_calibration(calibration_time)  // fires 1 once, 10 ms has passed
+
+  // Action used for the short back-up step when an edge is detected.
+  logical action back_up_done
+
+  // Which side(s) saw the edge, for the Backing->Turning handoff.
+  state edge_left: bool   = false
+  state edge_center: bool = false
+  state edge_right: bool  = false
+
+  // +1.0 = turning right (away from a left edge), -1.0 = turning left
+  // (away from a right edge). Set once in Backing, used repeatedly by
+  // the gyro-tracked turn in the Turning mode.
+  state edge_turn_dir: float = 1.0
+
+  // Whether we're currently past the "just started, still flat" stage
+  // and onto the actual slope. Used to detect "returned to flat".
+  state on_slope: bool = false
+  state slope_sample_count: int = 0
+  
+  // 0 = climbing up (haven't reached the top yet), 1 = descending.
+  state phase: int = 0
+
+  // Gyro z-angle recorded the moment we start the 180-degree turn.
+  state turn_baseline: float = 0.0
+
+  // Don't do anything until line-sensor calibration has finished.
+  state calibration_done: bool = false
+
+  // When the program starts: begin calibrating, keep the robot still.
+  reaction(startup)
+      -> line.calibrate, motor.left_speed, motor.right_speed,
+         display.line0, display.line1, display.line2 {=
+    lf_set(line.calibrate, true);
+    lf_set(motor.left_speed, 0.0);
+    lf_set(motor.right_speed, 0.0);
+    lf_set(display.line0, "CALIBRATING");
+    lf_set(display.line1, "Move over light");
+    lf_set(display.line2, "and dark areas");
+  =}
+
+  // Every time the read timer fires, ask all four sensors for a reading.
+  reaction(read) -> line.trigger, encoders.trigger, accelerometer.trigger, gyro.trigger {=
+    lf_set(line.trigger, true);
+    lf_set(encoders.trigger, true);
+    lf_set(accelerometer.trigger, true);
+    lf_set(gyro.trigger, true);
+  =}
+
+  // Calibration time is up: stop calibrating, start driving.
+  reaction(end_calibration) -> line.calibrate, display.line0, display.line1, display.line2 {=
+    lf_set(line.calibrate, false);
+    self->calibration_done = true;
+    lf_set(display.line0, "CLIMBING");
+    // Clear the calibration instructions now that we're done with them.
+    lf_set(display.line1, "");
+    lf_set(display.line2, "");
+  =}
+
+  initial mode Driving {
+    // Runs on every sensor update. Handles edge avoidance, detecting
+    // the top/bottom, and the roll-correction driving logic.
+    reaction(line.reflect) tilt.roll, tilt.pitch, gyro.z
+        -> reset(Backing), reset(TurningAround), reset(Done),
+           motor.left_speed, motor.right_speed, display.line0,
+           back_up_done {=
+
+      // Ignore readings until the line sensors have finished
+      // calibrating (their value isn't meaningful before that).
+      if (!self->calibration_done) return;
+
+      // Edge check first: it takes priority over everything else
+      bool left_detected =
+          line.reflect->value[0] > self->black_threshold ||
+          line.reflect->value[1] > self->black_threshold;
+      bool center_detected =
+          line.reflect->value[1] > self->black_threshold ||
+          line.reflect->value[2] > self->black_threshold ||
+          line.reflect->value[3] > self->black_threshold;
+      bool right_detected =
+          line.reflect->value[3] > self->black_threshold ||
+          line.reflect->value[4] > self->black_threshold;
+
+      // If any sensor saw dark, we've found an edge thus: stop driving
+      // forward and react to it instead of checking anything else below.
+      if (left_detected || center_detected || right_detected) {
+        self->edge_left = left_detected;
+        self->edge_center = center_detected;
+        self->edge_right = right_detected;
+
+        // Remember which side(s) saw the edge, then start backing away.
+        lf_set(motor.left_speed, -self->backup_speed);
+        lf_set(motor.right_speed, -self->backup_speed);
+        lf_set(display.line0, "BACKING");
+
+        // After backup_time has passed, back_up_done will fire and pick
+        // a turn direction based on the edge_left/right flags above.
+        lf_schedule(back_up_done, self->backup_time);
+        lf_set_mode(Backing);
+        return;
+      }
+
+        // No edge: check whether we've reached flat ground.
+        float pitch = tilt.pitch->value;
+        float roll = tilt.roll->value;
+
+        bool flat =
+        fabsf(pitch) <= self->flat_threshold &&
+        fabsf(roll) <= self->flat_threshold;
+
+      if (!self->on_slope) {
+      // Confirm that the robot has actually entered the descending slope.
+      if (fabsf(pitch) >= self->slope_threshold) {
+      self->slope_sample_count++;
+
+
+      // Five consecutive slope readings confirm that this is not noise.
+      if (self->slope_sample_count >= self->slope_confirm_samples) {
+     self->on_slope = true;
+     self->slope_sample_count = 0;
+      }
+     } else {
+     // The reading was not steep enough, so restart the count.
+     self->slope_sample_count = 0;
+     }
+     } else if (flat) {
+
+    // We were on the slope, and now we're flat again.
+    lf_set(motor.left_speed, 0.0);
+    lf_set(motor.right_speed, 0.0);
+
+    if (self->phase == 0) {
+    // Reached the top of the ramp: stop and turn around.
+    self->turn_baseline = gyro.z->value;
+    lf_set(display.line0, "TOP: TURNING");
+    lf_set_mode(TurningAround);
+        } else {
+          // Reached the bottom again: all done.
+          lf_set(display.line0, "DONE");
+          lf_set_mode(Done);
+        }
+        return;
+      }
+
+     //  Still driving: correct heading using roll.
+     //  roll       = How far the robot is tilted sideways
+     //  roll_gain  = How aggressively the robot corrects that tilt
+     //  correction = The amount added to one wheel and removed 
+     // from the other to keep the robot drive straight
+      float correction = self->roll_gain * roll;
+
+      if (self->phase == 0) { // means: robot is climbing.
+      // Climbing: use the original roll correction.
+      lf_set(motor.left_speed, self->base_speed - correction);
+      lf_set(motor.right_speed, self->base_speed + correction);
+    } else {
+      // Descending: reverse the correction after the 180-degree turn.
+      lf_set(motor.left_speed, self->base_speed + correction);
+      lf_set(motor.right_speed, self->base_speed - correction);
+    }
+    =}
+  }
+
+  mode Backing {
+    // Done backing up: pick a turn direction away from whichever side
+    // saw the edge, and remember the gyro's current angle so the
+    // Turning mode can measure how far we've actually rotated.
+    reaction(back_up_done) gyro.z
+        -> reset(Turning), motor.left_speed, motor.right_speed, display.line0 {=
+
+      if (self->edge_left && !self->edge_right) {
+        self->edge_turn_dir = 1.0;   // turn right, away from the left edge
+        lf_set(display.line0, "TURN RIGHT");
+      } else if (self->edge_right && !self->edge_left) {
+        self->edge_turn_dir = -1.0;  // turn left, away from the right edge
+        lf_set(display.line0, "TURN LEFT");
+      } else {
+        self->edge_turn_dir = 1.0;   // ambiguous: default to turning right
+        lf_set(display.line0, "TURN RIGHT");
+      }
+
+      self->turn_baseline = gyro.z->value;
+      lf_set(motor.left_speed, self->edge_turn_dir * self->turn_speed);
+      lf_set(motor.right_speed, -self->edge_turn_dir * self->turn_speed);
+      lf_set_mode(Turning);
+    =}
+  }
+
+  mode Turning {
+    // Keep turning in the chosen direction until the gyro says we've
+    // rotated edge_turn_angle degrees, then resume normal driving.
+    // (Same idea as TurningAround below, just a smaller target angle.)
+    reaction(gyro.z)
+        -> reset(Driving), motor.left_speed, motor.right_speed, display.line0 {=
+      float turned = fabsf(gyro.z->value - self->turn_baseline);
+      if (turned >= self->edge_turn_angle) {
+        lf_set(motor.left_speed, self->base_speed);
+        lf_set(motor.right_speed, self->base_speed);
+        lf_set(display.line0, self->phase == 0 ? "CLIMBING" : "DESCENDING");
+        lf_set_mode(Driving);
+      } else {
+        lf_set(motor.left_speed, self->edge_turn_dir * self->turn_speed);
+        lf_set(motor.right_speed, -self->edge_turn_dir * self->turn_speed);
+      }
+    =}
+  }
+
+    mode TurningAround {
+  reaction(gyro.z)
+      -> reset(Driving),
+         motor.left_speed,
+         motor.right_speed,
+         display.line0 {=
+
+    float turned =
+        fabsf(gyro.z->value - self->turn_baseline);
+
+    if (turned >= self->top_turn_angle) {
+      // Finish the turn and prepare for descent.
+      self->phase = 1;
+      self->on_slope = false;
+      self->slope_sample_count = 0;
+
+      lf_set(motor.left_speed, self->base_speed);
+      lf_set(motor.right_speed, self->base_speed);
+
+      lf_set(display.line0, "DESCENDING");
+      lf_set_mode(Driving);
+    } else {
+      // Continue the top turn.
+      lf_set(motor.left_speed, self->turn_speed);
+      lf_set(motor.right_speed, -self->turn_speed);
+    }
+  =}
+}
+
+  // Final mode entered after reaching the bottom.
+  mode Done {
+    // The most recent motor commands are already zero.
+  }
+} // Closes the main reactor.
